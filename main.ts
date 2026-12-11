@@ -18,9 +18,15 @@ const RESERVE_FLOOR_SOL = 50; // real SOL reserves needed before we look
 const MOMENTUM_X = 1.15; // price multiple over the lookback window
 const LOOKBACK_SLOTS = 120; // ~48 seconds of chain time
 const MIN_TRADES_RECENT = 4; // trades inside the lookback window
-const TAKE_PROFIT = 1.3; // sell everything at +30% over cost
-const STOP_LOSS = 0.88; // sell everything at -12% under cost
-const MAX_HOLD_SLOTS = 6000; // ~40 min: stale positions are dead weight
+const TAKE_PROFIT = 1.2; // bank +20% (dev sweep: tighter beat +30%)
+const STOP_LOSS = 0.9; // cut at -10% under cost (sweep: -8% stopped out winners)
+const MAX_HOLD_SLOTS = 4500; // ~30 min: stale positions are dead weight
+const MOMENTUM_CAP = 2.5; // a vertical already printed is someone else's exit
+const FLOW_MIN_BUY_SHARE = 0.6; // buy SOL share of recent flow (0 = off)
+const TRAIL_ARM = 1.18; // trailing exit arms once up this much
+const TRAIL_GIVEBACK = 0.88; // exit after giving back 12% from the peak
+const MAX_OPEN_SELF = 5; // our own cap, at most the harness cap
+const ENTRY_GAP_SLOTS = 0; // minimum slots between two buys (0 = off)
 const STALE_SLOTS = 1500; // no trade on the mint for this long -> exit
 const SIZE_FRACTION = 0.95; // share of the harness per-buy cap we use
 const PER_POSITION_CAP_SOL = 2.0;
@@ -40,12 +46,17 @@ interface Sample {
   realSol: number;
 }
 
+interface FlowMark {
+  slot: number;
+  buySol: number;
+  sellSol: number;
+}
+
 interface MintTrack {
   samples: Sample[];
   tradeSlots: number[];
+  flow: FlowMark[];
   lastTradeSlot: number;
-  buysRecent: number;
-  sellsRecent: number;
 }
 
 interface PositionMeta {
@@ -58,6 +69,7 @@ const meta = new Map<string, PositionMeta>();
 const tradedMints = new Set<string>();
 const lastSellSlot = new Map<string, number>();
 let firstSlot = -1;
+let lastBuySlot = -1_000_000;
 
 function priceOf(virtualQuote: bigint, virtualToken: bigint): number {
   if (virtualToken === 0n) return 0;
@@ -68,7 +80,7 @@ function priceOf(virtualQuote: bigint, virtualToken: bigint): number {
 function trackFor(mint: string): MintTrack {
   let t = tracks.get(mint);
   if (!t) {
-    t = { samples: [], tradeSlots: [], lastTradeSlot: -1, buysRecent: 0, sellsRecent: 0 };
+    t = { samples: [], tradeSlots: [], flow: [], lastTradeSlot: -1 };
     tracks.set(mint, t);
   }
   return t;
@@ -80,8 +92,8 @@ function ingest(batch: Batch): void {
       const t = trackFor(e.mint);
       t.tradeSlots.push(e.slot);
       t.lastTradeSlot = e.slot;
-      if (e.is_buy) t.buysRecent += 1;
-      else t.sellsRecent += 1;
+      const sol = Number(BigInt(e.quote_amount)) / 1e9;
+      t.flow.push({ slot: e.slot, buySol: e.is_buy ? sol : 0, sellSol: e.is_buy ? 0 : sol });
       t.samples.push({
         slot: e.slot,
         price: priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves)),
@@ -91,6 +103,7 @@ function ingest(batch: Batch): void {
       const cutoff = e.slot - LOOKBACK_SLOTS * 4;
       while (t.samples.length > 2 && t.samples[0].slot < cutoff) t.samples.shift();
       while (t.tradeSlots.length > 0 && t.tradeSlots[0] < cutoff) t.tradeSlots.shift();
+      while (t.flow.length > 0 && t.flow[0].slot < cutoff) t.flow.shift();
     } else if (e.event === 'CreateEvent') {
       const t = trackFor(e.mint);
       t.samples.push({
@@ -133,6 +146,21 @@ function recentTrades(t: MintTrack, nowSlot: number): number {
   return n;
 }
 
+// Share of recent traded SOL that was buying. A price can rise on one
+// wallet; flow share tells us whether the crowd agrees or is exiting
+// into the rise. Returns 1 when there is no flow to judge.
+function buyShare(t: MintTrack, nowSlot: number): number {
+  let buy = 0;
+  let sell = 0;
+  for (let i = t.flow.length - 1; i >= 0; i--) {
+    if (t.flow[i].slot < nowSlot - LOOKBACK_SLOTS) break;
+    buy += t.flow[i].buySol;
+    sell += t.flow[i].sellSol;
+  }
+  if (buy + sell <= 0) return 1;
+  return buy / (buy + sell);
+}
+
 // What the position would fetch right now, ignoring fees, over its cost.
 // Selling into the curve: tokens out, quote in, constant product on the
 // virtual reserves. Fees (~1.25% + tx) make the true figure a bit lower,
@@ -169,8 +197,11 @@ function exitOrders(state: BotState, batch: Batch): OrderInput[] {
     const held = batch.slot - m.firstSeenSlot;
     const t = tracks.get(mint);
     const quietFor = t && t.lastTradeSlot >= 0 ? batch.slot - t.lastTradeSlot : 0;
+    const trailing =
+      m.peakValueRatio >= TRAIL_ARM && ratio <= m.peakValueRatio * TRAIL_GIVEBACK;
     const shouldExit =
       ratio >= TAKE_PROFIT ||
+      trailing ||
       ratio <= STOP_LOSS ||
       held >= MAX_HOLD_SLOTS ||
       (held >= STALE_SLOTS && quietFor >= STALE_SLOTS);
@@ -193,10 +224,14 @@ interface Candidate {
 }
 
 function entryOrders(state: BotState, batch: Batch, slotsUsed: number): OrderInput[] {
-  const maxOpen = state.hello.caps.max_open_positions;
+  const maxOpen = Math.min(state.hello.caps.max_open_positions, MAX_OPEN_SELF);
   const committed = state.committedPositionCount();
-  const room = maxOpen - committed - slotsUsed;
+  let room = maxOpen - committed - slotsUsed;
   if (room <= 0) return [];
+  if (ENTRY_GAP_SLOTS > 0) {
+    if (batch.slot - lastBuySlot < ENTRY_GAP_SLOTS) return [];
+    room = 1; // one decision at a time when pacing entries
+  }
   const freeCash = state.freeCashLamports();
   if (freeCash <= LAMPORTS_PER_SOL / 20n) return []; // keep a fee buffer
 
@@ -227,7 +262,8 @@ function entryOrders(state: BotState, batch: Batch, slotsUsed: number): OrderInp
     const thenPrice = priceAgo(t, batch.slot, LOOKBACK_SLOTS);
     if (nowPrice <= 0 || thenPrice === null) continue;
     const momentum = nowPrice / thenPrice;
-    if (momentum < momentumNeed) continue;
+    if (momentum < momentumNeed || momentum > MOMENTUM_CAP) continue;
+    if (FLOW_MIN_BUY_SHARE > 0 && buyShare(t, batch.slot) < FLOW_MIN_BUY_SHARE) continue;
     // Prefer fresh coins (guardrail breadth), then stronger momentum
     // backed by deeper reserves.
     const freshBonus = tradedMints.has(mint) ? 0 : 0.5;
@@ -257,6 +293,7 @@ function entryOrders(state: BotState, batch: Batch, slotsUsed: number): OrderInp
     });
     cashLeft -= c.sizeLamports + state.txFeeLamports();
   }
+  if (orders.length > 0) lastBuySlot = batch.slot;
   return orders;
 }
 
